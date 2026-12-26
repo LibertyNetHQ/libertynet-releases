@@ -82,9 +82,25 @@ fi
 LN_HOME="${LN_HOME:-$HOME/.libertynet}"
 # 迁移后 $HOME/.libertynet 是指向数据目录的链接（#347）。用真实路径：否则 LN_SERVICE_USER=root 回滚时
 # unit 写的是链接路径，之后默认方式的 --status / --uninstall 认不出这份安装（unit 里的 ExecStart 对不上）。
-if [ -L "${LN_HOME}" ] && [ -d "${LN_HOME}" ]; then LN_HOME="$(cd -P "${LN_HOME}" && pwd)"; fi
+# 数据根目录里的链接只在根目录和链接都归 root 时才跟（管理员把数据搬到别的盘）：旧版把 ${LN_DATA_ROOT}
+# 也给了服务用户，里面的链接可能是它放的（安装时见 lock_data_root）。
+if [ -L "${LN_HOME}" ] && [ -d "${LN_HOME}" ]; then
+    case "$(readlink "${LN_HOME}")" in "${LN_DATA_ROOT}"/*) LN_HOME="$(readlink "${LN_HOME}")" ;; esac
+    case "${LN_HOME}" in
+        "${LN_DATA_ROOT}"/*)
+            if [ "$(stat -c %U "${LN_DATA_ROOT}" "${LN_HOME}" 2>/dev/null | sort -u)" = "root" ]; then
+                LN_HOME="$(cd -P "${LN_HOME}" && pwd)"
+            fi ;;
+        *) LN_HOME="$(cd -P "${LN_HOME}" && pwd)" ;;
+    esac
+fi
 BIN_DIR="${LN_HOME}/bin"
 BIN_PATH="${BIN_DIR}/${BIN_NAME}"
+# 专用用户模式下 root 用的那一份（root 属主）与命令入口，见 install_root_cli。
+ROOT_CLI="/usr/local/lib/libertynet/${BIN_NAME}"
+CLI_ENTRY="/usr/local/bin/${BIN_NAME}"
+CLI_MARK="LibertyNet install.sh root CLI entry"
+ROOT_CLI_FRESH=0
 CONFIG_PATH="${LN_HOME}/node.toml"
 KEY_PATH="${LN_HOME}/node.key"
 LOG_PATH="${LN_HOME}/node.log"
@@ -580,7 +596,7 @@ admission_gate() {
 redeem_invite() {
     [ -n "${INVITE}" ] || return 0
     local did body
-    did="$("${BIN_PATH}" --config "${CONFIG_PATH}" identity | awk '/DID:/ { print $2; exit }')"
+    did="$(run_node --config "${CONFIG_PATH}" identity | awk '/DID:/ { print $2; exit }')"
     if [ -z "${did}" ]; then
         if [ "${INVITE_REQUIRED:-0}" = "1" ]; then
             die "读不到本机 DID（ln-node identity 无输出），无法核销邀请码"
@@ -612,10 +628,127 @@ redeem_invite() {
 }
 
 install_bin() {
-    # $1 = 源文件；$2 = 目标路径
-    mkdir -p "$(dirname "$2")"
-    cp -f "$1" "$2"
-    chmod 755 "$2"
+    # $1 = 源文件；$2 = 目标路径。写临时文件再改名；目录归服务用户时以它的身份写（root 不跟随它放的链接）。
+    reclaim_home
+    # shellcheck disable=SC2016  # $1/$2/$t 由里面的 sh 展开
+    as_home_owner sh -c 'umask 022; mkdir -p "$1" && t="$(mktemp "$1/.ln-node.XXXXXX")" || exit 1
+        cat >"$t" && chmod 755 "$t" && mv -f "$t" "$2" || { rm -f "$t"; exit 1; }' \
+        _ "$(dirname "$2")" "$2" <"$1" || return 1
+    if root_cli_wanted; then
+        install_root_cli "$1" || warn "写不了 ${ROOT_CLI}：root 没有自己的命令行副本（不影响节点运行）。"
+    fi
+}
+
+# ---- root 不执行服务用户能改写的二进制 ------------------------------
+# 自动更新是服务进程自己做的：在 ${BIN_DIR} 里写临时文件、留 .prev、再 rename（ln-updater），
+# 所以那个目录必须归服务用户，里面的二进制 root 就不能直接执行。两条规则：
+#   本脚本：run_node 以服务用户身份执行；
+#   root 的命令行：${CLI_ENTRY} → root 属主的副本 ${ROOT_CLI}（来自同一份校验过的产物）。
+
+# LN_HOME（或它所在的数据根目录）归服务用户时打印该用户名，否则什么也不打印（非 root 运行本脚本时也不打印）。
+home_owner() {
+    [ "$(id -u)" = "0" ] || return 0
+    local o d
+    for d in "${LN_DATA_ROOT}" "${LN_HOME}"; do
+        case "${LN_HOME}" in "${d}"|"${d}"/*) ;; *) continue ;; esac
+        o="$(stat -c %U "${d}" 2>/dev/null || true)"
+        case "${o}" in
+            ""|root|UNKNOWN) ;;
+            libertynet|"${SERVICE_USER}") printf '%s' "${o}"; return 0 ;;
+            *) if grep -qsx "User=${o}" /etc/systemd/system/libertynet-node.service; then printf '%s' "${o}"; return 0; fi ;;
+        esac
+    done
+}
+
+# 数据根目录归 root（服务用户只能穿过）：否则它能把整个 LN_HOME 换成别的目录或链接。安装动手之前先锁。
+lock_data_root() {
+    [ "$(id -u)" = "0" ] && [ -d "${LN_DATA_ROOT}" ] || return 0
+    case "${LN_HOME}" in "${LN_DATA_ROOT}"/*) ;; *) return 0 ;; esac
+    chown root "${LN_DATA_ROOT}"; chmod 710 "${LN_DATA_ROOT}"
+    if [ -L "${LN_HOME}" ]; then
+        die "${LN_HOME} 是链接（→ $(readlink "${LN_HOME}")），而服务用户可能改过它；核对后用 LN_HOME=<真实路径> 重跑"
+    fi
+}
+
+# 以 LN_HOME 的属主执行；不归服务用户就原样执行。不带 root 的环境变量，也不带 fd 3。
+# 那份程序可能已被服务用户换掉 ⇒ setsid：没有控制终端，就不能往 root 的终端里塞输入（TIOCSTI）。
+as_home_owner() {
+    local u; u="$(home_owner)"
+    if [ -z "${u}" ]; then "$@"; return; fi
+    local session="setsid --wait"
+    # 刚装好的 root 副本是可信的；`operator --create` 要用 /dev/tty 当面问人。
+    [ "$1" = "${ROOT_CLI}" ] && session=""
+    # shellcheck disable=SC2086
+    env -i PATH="${PATH}" HOME="${LN_HOME%/*}" TERM="${TERM:-dumb}" LANG="${LANG:-C}" \
+        ${session} setpriv --no-new-privs --reuid="${u}" --regid="$(id -g "${u}")" --init-groups "$@" 3>&-
+}
+
+run_node() {
+    if [ "${ROOT_CLI_FRESH}" = "1" ] && [ -n "$(home_owner)" ]; then as_home_owner "${ROOT_CLI}" "$@"
+    else as_home_owner "${BIN_PATH}" "$@"; fi
+}
+
+root_cli_wanted() { [ "$(id -u)" = "0" ] && service_user_mode && [ "$(planned_service_mode)" = "systemd" ]; }
+
+# $1 = 校验过的产物
+install_root_cli() {
+    local dir="${ROOT_CLI%/*}" t
+    install -d -m 755 "${dir}" && t="$(mktemp "${dir}/.${BIN_NAME}.XXXXXX")" || return 1
+    cp "$1" "${t}" && chmod 755 "${t}" && mv -f "${t}" "${ROOT_CLI}" || { rm -f "${t}"; return 1; }
+    ROOT_CLI_FRESH=1
+}
+
+# ${CLI_ENTRY} 是不是我们放的：本函数写的入口，或旧版指向 ${BIN_PATH} 的链接。
+cli_entry_is_ours() {
+    grep -qsF "${CLI_MARK}" "${CLI_ENTRY}" && return 0
+    [ -L "${CLI_ENTRY}" ] && [ "$(readlink -f "${CLI_ENTRY}")" = "$(readlink -f "${BIN_PATH}")" ]
+}
+
+install_cli_entry() {
+    if ! root_cli_wanted; then
+        # 回到以 root 运行：二进制归 root，不再需要入口与副本。
+        if [ "$(id -u)" = "0" ] && grep -qsF "${CLI_MARK}" "${CLI_ENTRY}"; then rm -f "${CLI_ENTRY}" "${ROOT_CLI}"; fi
+        return 0
+    fi
+    if { [ -e "${CLI_ENTRY}" ] || [ -L "${CLI_ENTRY}" ]; } && ! cli_entry_is_ours; then
+        warn "${CLI_ENTRY} 不是本脚本放的，保留不动。root 请用 ${ROOT_CLI}，不要执行 ${BIN_PATH}。"
+        return 0
+    fi
+    [ "${ROOT_CLI_FRESH}" = "1" ] || return 0
+    local t
+    install -d -m 755 "${CLI_ENTRY%/*}" && t="$(mktemp "${CLI_ENTRY%/*}/.${BIN_NAME}.XXXXXX")" || return 1
+    {
+        printf '#!/bin/bash\n# %s\n' "${CLI_MARK}"
+        printf '# 服务用户能改写 node_bin（自动更新要用），所以 root 不直接执行它：平时用 root 属主的副本；\n'
+        printf '# 回答「装着哪一版」或换回上一版的命令要用它本身，以服务用户身份执行。\n'
+        printf 'node_bin=%q user=%q cli=%q\nexport HOME=%q\n' "${BIN_PATH}" "${SERVICE_USER}" "${ROOT_CLI}" "${LN_HOME%/*}"
+        cat <<'EOF'
+if [ "$(id -u)" = 0 ]; then
+    for a in "$@"; do
+        case "$a" in
+            rollback|status|--version|-V)
+                exec env -i PATH="$PATH" HOME="$HOME" TERM="${TERM:-dumb}" LANG="${LANG:-C}" \
+                    setsid --wait setpriv --no-new-privs --reuid="$user" --regid="$(id -g "$user")" --init-groups "$node_bin" "$@" ;;
+        esac
+    done
+fi
+exec "$cli" "$@"
+EOF
+    } >"${t}"
+    chmod 755 "${t}" && mv -f "${t}" "${CLI_ENTRY}"
+}
+
+# 接下来由 root 运行（LN_SERVICE_USER=root，或 systemd 没在跑），而目录还归服务用户 ⇒ 先收回，
+# 否则就是 root 服务执行一份别人能改写的二进制。bin/ 整个丢掉（紧接着重装）：里面的 .prev 和
+# 换装记录同样是服务用户能写的，root 服务启动时会照着记录把 .prev 换回来执行。
+reclaim_home() {
+    [ -n "$(home_owner)" ] && ! root_cli_wanted || return 0
+    info "服务改以 root 运行：${LN_HOME} 收回 root 属主"
+    systemctl stop libertynet-node.service >/dev/null 2>&1 || true
+    # 先关上顶层目录：700 同时把 ACL 掩码清零，服务用户留下的 ACL 也进不来。
+    chown root: "${LN_HOME}"; chmod 700 "${LN_HOME}"
+    chown -R root: "${LN_HOME}"
+    rm -rf "${BIN_DIR}"
 }
 
 # ---- 带指数退避的下载 --------------------------------------------
@@ -903,7 +1036,11 @@ build_from_source() {
 
     local src="${LN_HOME}/src"
     info "从源码编译（平台无预编译产物，耗时较长）..."
-    if [ -d "${src}/.git" ]; then
+    if [ "$(id -u)" = "0" ]; then
+        # root 不在 ${LN_HOME} 里编译：服务用户能改那里的源码、build.rs 和 cargo 配置。
+        src="$(mktemp -d "${HOME}/.ln-node-build.XXXXXX")"
+        git clone --depth 1 "https://github.com/${REPO}.git" "${src}" --quiet || { rm -rf "${src}"; die "取源码失败"; }
+    elif [ -d "${src}/.git" ]; then
         git -C "${src}" fetch --depth 1 origin main --quiet && \
             git -C "${src}" reset --hard origin/main --quiet
     else
@@ -913,10 +1050,11 @@ build_from_source() {
 
     ( cd "${src}" && cargo build --release --bin "${BIN_NAME}" )
     install_bin "${src}/target/release/${BIN_NAME}" "${BIN_PATH}"
+    if [ "$(id -u)" = "0" ]; then rm -rf "${src}"; fi
 }
 
 install_binary() {
-    mkdir -p "${BIN_DIR}"
+    as_home_owner mkdir -p "${BIN_DIR}"
 
     local slug="${PLATFORM}-${ARCH}"
     local tag="${VERSION}"
@@ -1107,13 +1245,13 @@ write_consent_record() {
 generate_identity() {
     if [ -f "${KEY_PATH}" ]; then
         info "已存在节点身份，复用现有 DID："
-        "${BIN_PATH}" --config "${CONFIG_PATH}" identity || true
+        run_node --config "${CONFIG_PATH}" identity || true
         # 存量迁移：旧版本落下的 0644 私钥收紧到 0600。不换密钥，DID 不变。
         chmod 600 "${KEY_PATH}" || warn "无法 chmod 600 ${KEY_PATH}，请手工处理"
         return
     fi
     info "生成节点身份（DID）..."
-    "${BIN_PATH}" --config "${CONFIG_PATH}" identity --generate
+    run_node --config "${CONFIG_PATH}" identity --generate
     # WP-03 #291：0.1.12+ 的 ln-node 本身就以 0600 落盘；这里再收一次，覆盖用旧二进制
     # 生成的情况（umask 0022 ⇒ 0644，同机其他用户可读私钥）。
     chmod 600 "${KEY_PATH}"
@@ -1135,7 +1273,7 @@ bind_operator() {
     # 已绑定则复用
     if grep -q '^operator_did' "${CONFIG_PATH}" 2>/dev/null; then
         info "本机已声明 Operator，复用："
-        "${BIN_PATH}" --config "${CONFIG_PATH}" operator || true
+        run_node --config "${CONFIG_PATH}" operator || true
         OPERATOR_STATE="declared"
         return
     fi
@@ -1144,7 +1282,7 @@ bind_operator() {
 
     # 给了公开的 Operator DID ⇒ 直接绑定。绑定只记录公开 DID，本机不碰任何私钥/助记词。
     if [ -n "${OPERATOR_DID_ARG}" ]; then
-        "${BIN_PATH}" --config "${CONFIG_PATH}" operator --bind "${OPERATOR_DID_ARG}" \
+        run_node --config "${CONFIG_PATH}" operator --bind "${OPERATOR_DID_ARG}" \
             || die "绑定 Operator DID 失败：${OPERATOR_DID_ARG}"
         OPERATOR_STATE="declared"
         return
@@ -1178,7 +1316,7 @@ bind_operator() {
         if [ -n "${did}" ]; then
             OPERATOR_DID_ARG="${did}"
             check_operator_did_shape
-            "${BIN_PATH}" --config "${CONFIG_PATH}" operator --bind "${did}" \
+            run_node --config "${CONFIG_PATH}" operator --bind "${did}" \
                 || die "绑定 Operator DID 失败：${did}"
             OPERATOR_STATE="declared"
             return
@@ -1187,7 +1325,7 @@ bind_operator() {
     fi
 
     # 新建（仅限有人坐在终端前）：ln-node 生成身份+助记词、当面抽查、写 Keychain、写 operator_did
-    "${BIN_PATH}" --config "${CONFIG_PATH}" operator --create
+    run_node --config "${CONFIG_PATH}" operator --create
     OPERATOR_STATE="declared"
 }
 
@@ -1208,7 +1346,7 @@ migrate_legacy_home() {
     info "迁移存量安装：${src} → ${dst}（服务改以 ${SERVICE_USER} 运行；身份不变）"
     d0="$("${src}/bin/${BIN_NAME}" --config "${src}/node.toml" identity 2>/dev/null | awk '/DID:/ { print $2; exit }' || true)"
     systemctl stop libertynet-node.service >/dev/null 2>&1 || true
-    mkdir -p "${LN_DATA_ROOT}"; chmod 700 "${LN_DATA_ROOT}"
+    mkdir -p "${LN_DATA_ROOT}"; chown root: "${LN_DATA_ROOT}"; chmod 700 "${LN_DATA_ROOT}"
     [ ! -e "${dst}" ] || die "迁移目标 ${dst} 已存在但没有 node.key —— 不覆盖，请人工检查"
     mv "${src}" "${dst}" || die "无法把 ${src} 移到 ${dst}"
     if [ -f "${dst}/node.toml" ]; then
@@ -1239,7 +1377,7 @@ ensure_service_user() {
             --shell "${nologin}" "${SERVICE_USER}" || die "无法创建系统用户 ${SERVICE_USER}"
     fi
     case "${LN_HOME}" in "${LN_DATA_ROOT}"/*)
-        mkdir -p "${LN_DATA_ROOT}"; chown "${SERVICE_USER}:" "${LN_DATA_ROOT}"; chmod 700 "${LN_DATA_ROOT}" ;;
+        mkdir -p "${LN_DATA_ROOT}"; chown "root:$(id -g "${SERVICE_USER}")" "${LN_DATA_ROOT}"; chmod 710 "${LN_DATA_ROOT}" ;;
     esac
     chown -R "${SERVICE_USER}:" "${LN_HOME}"
     chmod 700 "${LN_HOME}"
@@ -1296,6 +1434,7 @@ start_systemd() {
     # `sudo` 实跑（linux-root-sd）实测：install.sh 退出 15，测试 21 条 FAIL。
     local unit="/etc/systemd/system/libertynet-node.service"
     ensure_service_user
+    install_cli_entry || warn "写不了 ${CLI_ENTRY}：root 请用 ${ROOT_CLI}（不影响节点运行）。"
     info "安装 systemd 服务 → ${unit}（运行用户：${SERVICE_USER}）"
     cat > "${unit}" <<EOF
 [Unit]
@@ -1672,10 +1811,14 @@ install_provider() {
     # 之后**不再成立** —— earn.sh 现在自己按实际存在的布局找 bin+config
     # （`resolve_node_layout`），不依赖这座桥。所以这一行今天只剩「让运营者能直接
     # 敲 ln-node」这一个作用，不要再把它当成摘要正确性的前提。）
-    if [ -x "${BIN_PATH}" ] && [ ! -e /usr/local/bin/"${BIN_NAME}" ]; then
+    if ! root_cli_wanted && [ -x "${BIN_PATH}" ] && [ ! -e /usr/local/bin/"${BIN_NAME}" ]; then
         ln -sf "${BIN_PATH}" /usr/local/bin/"${BIN_NAME}" 2>/dev/null \
             || warn "没能把 ${BIN_NAME} 链到 /usr/local/bin（不影响挣钱，只影响下面那几行字准不准）。"
     fi
+
+    # earn.sh 以 root 执行 LN_NODE_BIN：给它 root 属主的那一份。
+    local node_bin="${BIN_PATH}"
+    if root_cli_wanted; then node_bin="${ROOT_CLI}"; fi
 
     # `LN_SKIP_NODE=1`：网络节点这一半上面已经装完了，earn.sh 只需要装 provider
     # 那一半（它自己支持这个开关）。LN_ADVERTISE / LN_PRICE / LN_REGION / LN_CELL
@@ -1684,7 +1827,7 @@ install_provider() {
     # （/usr/local/bin + /etc/libertynet），而这个脚本把节点装在 ${LN_HOME} 下。不传的话
     # earn.sh 在 Mac 上会把 provider 装到另一套路径去，并且在最后一段把一台正在跑的
     # 节点报成「没装 / 读不出」—— 2026-11-20 真机实测到的那两句假话。
-    if LN_HOME="${LN_HOME}" LN_NODE_BIN="${BIN_PATH}" LN_NODE_CONFIG="${CONFIG_PATH}" \
+    if LN_HOME="${LN_HOME}" LN_NODE_BIN="${node_bin}" LN_NODE_CONFIG="${CONFIG_PATH}" \
        LN_SKIP_NODE=1 bash "${script}" 3>&- </dev/null; then
         rm -rf "${tmp}"
         # 别用现在时。打印这一行的那一刻，协调器**还不知道**这台机器存在 ——
@@ -1764,7 +1907,7 @@ verify_registration() {
     esac
 
     # 第 2 步：本机 DID 到底有没有落进注册表。守护进程刚起来，给它最多 45 秒。
-    did="$("${BIN_PATH}" --config "${CONFIG_PATH}" identity 2>/dev/null \
+    did="$(run_node --config "${CONFIG_PATH}" identity 2>/dev/null \
         | awk '/DID:/ { print $2; exit }')"
     if [ -z "${did}" ]; then
         warn "读不到本机 DID，跳过注册确认（ln-node identity 无输出）。"
@@ -1819,7 +1962,7 @@ on_install_exit() {
     fi
     warn "安装未完成（退出码 ${rc}），正在做最小清理……"
     # 只删“跑不起来”的损坏二进制，避免误删已装好的旧版本。
-    if [ -f "${BIN_PATH}" ] && ! "${BIN_PATH}" --help >/dev/null 2>&1; then
+    if [ -f "${BIN_PATH}" ] && ! run_node --help >/dev/null 2>&1; then
         rm -f "${BIN_PATH}" && warn "已删除损坏的二进制：${BIN_PATH}"
     fi
     # 仅当本次是全新安装、且尚未生成身份时，才清掉我们刚建的空壳目录
@@ -1841,8 +1984,8 @@ emit_install_result() {
     RESULT_EMITTED=1
     [ "${rc}" = "0" ] && ok=true || ok=false
     if [ -x "${BIN_PATH}" ] && [ -f "${CONFIG_PATH}" ]; then
-        did="$("${BIN_PATH}" --config "${CONFIG_PATH}" identity 2>/dev/null | awk '/DID:/ { print $2; exit }' || true)"
-        ver="$("${BIN_PATH}" --version 2>/dev/null | head -1 || true)"
+        did="$(run_node --config "${CONFIG_PATH}" identity 2>/dev/null | awk '/DID:/ { print $2; exit }' || true)"
+        ver="$(run_node --version 2>/dev/null | head -1 || true)"
     fi
     local ready=false
     [ "${rc}" = "0" ] && [ "${REGISTERED}" = "yes" ] && ready=true
@@ -1976,7 +2119,7 @@ support_state() {
 # =================================================================
 
 binary_supports_pause() {
-    [ -x "${BIN_PATH}" ] && "${BIN_PATH}" --help 2>/dev/null | grep -Eq '^[[:space:]]+pause([[:space:]]|$)'
+    [ -x "${BIN_PATH}" ] && run_node --help 2>/dev/null | grep -Eq '^[[:space:]]+pause([[:space:]]|$)'
 }
 paused_json() {  # true / false / null（版本不支持暂停）
     if ! binary_supports_pause; then printf 'null'
@@ -1988,10 +2131,10 @@ run_control() {
     if [ ! -x "${BIN_PATH}" ]; then
         rc=10; note="not installed: ${BIN_PATH} missing"
     else
-        ver="$("${BIN_PATH}" --version 2>/dev/null | head -1 || true)"
+        ver="$(run_node --version 2>/dev/null | head -1 || true)"
         if ! binary_supports_pause; then
             rc=18; note="installed ln-node (${ver}) has no pause/resume; upgrade by re-running the installer"
-        elif "${BIN_PATH}" --config "${CONFIG_PATH}" "${action}" >&2; then
+        elif run_node --config "${CONFIG_PATH}" "${action}" >&2; then
             ok=true
             if [ "${action}" = "pause" ]; then note="paused: no new work accepted; in-flight tasks finish, heartbeat and registration continue"
             else note="resumed: accepting new work"; fi
@@ -2013,12 +2156,12 @@ run_status() {
     prob() { problems="${problems}${sep}$(json_str "$1")"; sep=","; }
     if [ -x "${BIN_PATH}" ]; then
         installed=true
-        ver="$("${BIN_PATH}" --version 2>/dev/null | head -1 || true)"
+        ver="$(run_node --version 2>/dev/null | head -1 || true)"
     else
         prob "not installed: ${BIN_PATH} missing"
     fi
     if [ -f "${CONFIG_PATH}" ] && [ "${installed}" = "true" ]; then
-        did="$("${BIN_PATH}" --config "${CONFIG_PATH}" identity 2>/dev/null | awk '/DID:/ { print $2; exit }' || true)"
+        did="$(run_node --config "${CONFIG_PATH}" identity 2>/dev/null | awk '/DID:/ { print $2; exit }' || true)"
         maddr="$(awk '/^\[/{sec=$0} sec=="[metrics]" && /^[[:space:]]*bind_addr/ { gsub(/.*=[[:space:]]*"|".*/, ""); print; exit }' "${CONFIG_PATH}")"
     fi
     if [ "$(id -u)" = "0" ] && need systemctl && systemd_running && systemctl is-active --quiet libertynet-node.service 2>/dev/null; then
@@ -2140,6 +2283,10 @@ run_uninstall() {
     if [ -L /usr/local/bin/"${BIN_NAME}" ] && [ "$(readlink /usr/local/bin/"${BIN_NAME}")" = "${BIN_PATH}" ]; then
         rm -f /usr/local/bin/"${BIN_NAME}" 2>/dev/null && add_removed "/usr/local/bin/${BIN_NAME}"
     fi
+    if grep -qsF "${CLI_MARK}" "${CLI_ENTRY}" && grep -qF "${BIN_PATH}" "${CLI_ENTRY}"; then
+        rm -f "${CLI_ENTRY}" "${ROOT_CLI}" 2>/dev/null && add_removed "${CLI_ENTRY}"
+        rmdir "${ROOT_CLI%/*}" 2>/dev/null || true
+    fi
     if [ -e "${BIN_PATH}" ]; then rm -f "${BIN_PATH}" && add_removed "${BIN_PATH}"; fi
     rmdir "${BIN_DIR}" 2>/dev/null || true
 
@@ -2217,6 +2364,7 @@ main() {
     # 授权在动任何东西之前问（Ch.18：先说清楚再开始）。
     decide_consent
     stage "config" 13
+    lock_data_root
     migrate_legacy_home
     stage "artifact" 12
     T_ART0="$(now_ms)"
@@ -2228,6 +2376,9 @@ main() {
     write_config
     [ "${config_preexisted}" = "1" ] && apply_consent_to_existing
     write_consent_record
+    # 上面几步是 root 写的；下面的 ln-node 以服务用户身份跑，要读得到。
+    local owner; owner="$(home_owner)"
+    if [ -n "${owner}" ]; then chown -R "${owner}:" "${LN_HOME}"; fi
     generate_identity
     stage "admission" 11
     redeem_invite
@@ -2271,9 +2422,14 @@ main() {
         warn "没有算力授权：不安装算力 provider，这台机器不会运行计算任务，也挣不到 Credits。"
         warn "要参与：重跑安装并带 --consent all（或在 --consent 里加 compute）。"
     fi
-    printf "\n把 ln-node 加入 PATH（可选）：\n"
-    # shellcheck disable=SC2016  # 有意保留字面 $PATH：这是打印给用户照抄的命令，不应展开
-    printf '  %bexport PATH="%s:$PATH"%b\n' "${C_B}" "${BIN_DIR}" "${C_0}"
+    if root_cli_wanted; then
+        printf "\n命令行入口：%s\n" "${CLI_ENTRY}"
+        warn "root 不要执行 ${BIN_PATH}，也不要把 ${BIN_DIR} 或 ~/.libertynet/bin 放进 root 的 PATH：服务用户能改写它。"
+    else
+        printf "\n把 ln-node 加入 PATH（可选）：\n"
+        # shellcheck disable=SC2016  # 有意保留字面 $PATH：这是打印给用户照抄的命令，不应展开
+        printf '  %bexport PATH="%s:$PATH"%b\n' "${C_B}" "${BIN_DIR}" "${C_0}"
+    fi
 
     # 引导下一步：把节点绑定到浏览器 Operator Console（双签名 Web 绑定闭环）。
     printf '\n%b下一步 — 绑定到 Operator Console：%b\n' "${C_B}" "${C_0}"
