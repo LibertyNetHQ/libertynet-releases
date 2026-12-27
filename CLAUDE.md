@@ -27,6 +27,7 @@ Every task is complete ONLY when all three conditions hold:
 - **Mandatory human pause ONLY for:** Destructive database/infra operations, production deployments, secret/credential changes, or architectural trade-offs that alter public APIs.
 
 ## 5. Project Commands & Architecture Map
+- UI: read `UI-STANDARD.md` before any screen work. New screens use it; existing screens change only on the owner's command.
 - Build: — (installer script, no build step)
 - Targeted Test: `python3 -m pytest tests/test_install_sh.py -k <test_name>`
 - Full Suite (End-only): `bash tests/test-install-sh.sh && python3 -m pytest tests/`
