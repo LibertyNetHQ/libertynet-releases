@@ -1,9 +1,7 @@
 name: ci
 
+# 上线前服务器不跑测试（创始人 2026-12-27）：测试由开发时在本地跑一次；需要全套时手动触发。
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
   schedule:
     - cron: '41 6 * * *'   # 每天跑一次，持续盯住线上 install.sh 是否漂移
